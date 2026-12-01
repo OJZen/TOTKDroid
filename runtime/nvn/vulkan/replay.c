@@ -167,6 +167,18 @@ static inline void run(uint64_t *p, uint64_t h) {
         rp_real.vkCmdPushConstants(cb, (VkPipelineLayout)(uintptr_t)p[2], (VkShaderStageFlags)p[3], aux, v, d);
         break;
     }
+    case RP_BEGIN_CLASSIC: {
+        _Static_assert(sizeof(VkRect2D) == 16 && sizeof(VkClearValue) == 16, "classic replay packet layout");
+        VkClearValue clears[9];
+        VkRenderPassBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = (VkRenderPass)(uintptr_t)p[2], .framebuffer = (VkFramebuffer)(uintptr_t)p[3],
+            .clearValueCount = aux, .pClearValues = aux ? clears : NULL};
+        memcpy(&begin.renderArea, p + 4, sizeof begin.renderArea);
+        if (aux) memcpy(clears, p + 6, aux * sizeof *clears);
+        rp_real.vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        break;
+    }
+    case RP_END_CLASSIC: rp_real.vkCmdEndRenderPass(cb); break;
     case RP_BEGIN_RENDERING: {
         VkRenderingInfo ri;
         VkRenderingAttachmentInfo at[10];
@@ -240,7 +252,7 @@ static void *rp_main(void *arg) {
             }
             int r = sched_setaffinity(0, sizeof set, &set);
             LOG("[replay] on cores %s: %s\n", e, r ? "failed" : "ok");
-        }
+        } else if (plat_is_mt6899()) plat_replay_thread_pin();
     }
     uint64_t r = 0;
     for (;;) {
@@ -325,10 +337,10 @@ void vk_rp_frame(void) {
         {   // the replay thread's time by packet type
             static const char *nm[] = {"wrap", "u32", "face", "stencil op", "depth bias", "blend", "viewport", "scissor", "pipe",
                                        "sets", "ib", "vb", "draw", "draw idx", "push", "begin", "end", "barrier",
-                                       "dispatch", "copy i2b", "mem barrier", "vi"};
+                                       "dispatch", "copy i2b", "mem barrier", "vi", "begin classic", "end classic"};
             char b[1024];
             int n = 0;
-            for (int k = 1; k < 22 && n < 900; k++)
+            for (int k = 1; k < (int)(sizeof nm / sizeof nm[0]) && n < 900; k++)
                 if (st_op_n[k]) n += snprintf(b + n, sizeof b - n, " %s %.0f/%.3fms/max%.0fus", nm[k], (double)st_op_n[k] / frames,
                                               st_op_ns[k] / 1e6 / frames, st_op_max[k] / 1e3);
             LOG("[replay]   per frame:%s\n", b);
@@ -451,10 +463,23 @@ static VKAPI_ATTR void VKAPI_CALL shim_vkFreeCommandBuffers(VkDevice d, VkComman
     rp_real.vkFreeCommandBuffers(d, p, n, c);
 }
 
+bool vk_rp_enabled(void) {
+    static atomic_int cached;
+    int state = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!state) {
+        const char *e = getenv("LARECOMP_VK_REPLAY");
+        bool enabled = e ? atoi(e) != 0 : plat_is_mt6899();
+        state = enabled ? 1 : -1;
+        atomic_store_explicit(&cached, state, memory_order_relaxed);
+    }
+    return state > 0;
+}
+
 void vk_rp_install(void) {
-    const char *e = getenv("LARECOMP_VK_REPLAY"), *ab = getenv("LARECOMP_AB");
-    bool want = (e && atoi(e) != 0) || (ab && strstr(ab, ":replay"));
+    const char *ab = getenv("LARECOMP_AB");
+    bool want = vk_rp_enabled() || (ab && strstr(ab, ":replay"));
     if (!want || vkCmdDraw == shim_vkCmdDraw) return;  // (off, or already in: device.c may run this again)
+    if (plat_is_mt6899()) spin_ns = 350000;
     if (getenv("LARECOMP_VK_REPLAY_SPIN_US")) spin_ns = (uint64_t)atoll(getenv("LARECOMP_VK_REPLAY_SPIN_US")) * 1000;
     log_on = getenv("LARECOMP_VK_REPLAY_LOG") != NULL;
 #define RP_SAVE(f) rp_real.f = f; if (f) f = shim_##f;
