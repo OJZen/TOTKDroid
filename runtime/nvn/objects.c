@@ -1723,7 +1723,9 @@ void rt_cutscene_done(void) {
 static void rt_cutscene_present(void) {  // (each present: the marks of the frame it ends)
     for (int i = 0; i < 4; i++) {
         uint32_t n = atomic_exchange_explicit(&cutscene_frame_hits[i], 0, memory_order_relaxed);
-        if (n >= 1 && n <= 2) atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
+        // The animated title mural uses the scripted camera too. Only story cameras need the 30 Hz hold.
+        if (n >= 1 && n <= 2 && !totk_title_stage())
+            atomic_store_explicit(&cutscene_ns, plat_now_ns(), memory_order_relaxed);
     }
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_CUTSCENE") != NULL;
@@ -1819,6 +1821,15 @@ static void totk_auto_present(uint64_t now) {
     if (totk_thermal_hold(now)) {
         if (totk_auto60) totk_auto60 = false, trial_at = 0, bad = 0, sum = n = 0, win_start = 0;
         retry_at = now;  // (60 tried as soon as it has cooled)
+        return;
+    }
+    // Let Dynamic resolution reach the title's 60 Hz budget before judging the world workload.
+    // The animated mural spends its first seconds compiling pipelines and resizing targets.
+    if (totk_title_stage() && g_settings.res_mode == RES_DYNAMIC) {
+        totk_auto60 = true;
+        retry_at = trial_at = win_start = sum = 0;
+        n = bad = 0;
+        backoff = 20000000000ull;
         return;
     }
     if (!p || p > 100000000ull || rt_cutscene()) return;
@@ -2146,6 +2157,15 @@ NVN(nvnQueuePresentTexture) {
         {   extern int g_present_vsyncs;  // (output_scale.c: dynamic resolution's frame time target)
             g_present_vsyncs = n;
         }
+#ifdef __ANDROID__
+        extern bool vk_title_fifo_paced(void);
+        if (on && n == 1 && totk_title_stage() && vk_title_fifo_paced()) {
+            // A presenting 60 Hz FIFO already supplies one tick per displayed buffer.
+            // A second independent software tick occasionally misses the next scanout.
+            g_present_vsync_wait_ns = 0;
+            last_vs = __atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED);
+        } else
+#endif
         if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;
             // after a long frame the grid starts again. framepace.c sets the game's clock from when it went out.
@@ -2162,7 +2182,15 @@ NVN(nvnQueuePresentTexture) {
             extern void vk_tl(const char *what, uint64_t a, uint64_t b);
             vk_tl("game: vsync wait (count, want)", g_vsync_count, want);
 #endif
-            while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want) usleep(500);
+#ifdef __ANDROID__
+            // Wake on the timer signal itself to avoid the half-millisecond polling
+            // jitter in the animated title's 16.67 ms frame budget.
+            if (totk_title_pacing_enabled() && totk_title_stage()) {
+                extern void vi_wait_for_vsync(uint64_t want);
+                vi_wait_for_vsync(want);
+            } else
+#endif
+                while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want) usleep(500);
 #ifdef __ANDROID__
             vk_tl("game: vsync wait end", g_vsync_count, 0);
 #endif
